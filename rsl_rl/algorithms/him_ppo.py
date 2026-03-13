@@ -124,6 +124,9 @@ class HIMPPO:
         mean_surrogate_loss = 0
         mean_estimation_loss = 0
         mean_swap_loss = 0
+        mean_entropy = 0
+        mean_kl = 0
+        mean_grad_norm = 0
         
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
@@ -138,11 +141,12 @@ class HIMPPO:
                 entropy_batch = self.actor_critic.entropy
 
                 # KL
+                kl_per_sample = None
                 if self.desired_kl != None and self.schedule == 'adaptive':
                     with torch.inference_mode():
-                        kl = torch.sum(
+                        kl_per_sample = torch.sum(
                             torch.log(sigma_batch / old_sigma_batch + 1.e-5) + (torch.square(old_sigma_batch) + torch.square(old_mu_batch - mu_batch)) / (2.0 * torch.square(sigma_batch)) - 0.5, axis=-1)
-                        kl_mean = torch.mean(kl)
+                        kl_mean = torch.mean(kl_per_sample)
 
                         if kl_mean > self.desired_kl * 2.0:
                             self.learning_rate = max(1e-5, self.learning_rate / 1.5)
@@ -151,6 +155,8 @@ class HIMPPO:
                         
                         for param_group in self.optimizer.param_groups:
                             param_group['lr'] = self.learning_rate
+                        
+                        mean_kl += kl_mean.item()
 
                 #Estimator Update
                 estimation_loss, swap_loss = self.actor_critic.estimator.update(obs_batch, next_critic_obs_batch, lr=self.learning_rate)
@@ -177,19 +183,25 @@ class HIMPPO:
                 # Gradient step
                 self.optimizer.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.policy_params, self.max_grad_norm)
+                grad_norm = nn.utils.clip_grad_norm_(self.policy_params, self.max_grad_norm)
                 self.optimizer.step()
 
                 mean_value_loss += value_loss.item()
                 mean_surrogate_loss += surrogate_loss.item()
                 mean_estimation_loss += estimation_loss
                 mean_swap_loss += swap_loss
+                mean_entropy += entropy_batch.mean().item()
+                mean_grad_norm += grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
 
         num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
         mean_surrogate_loss /= num_updates
         mean_estimation_loss /= num_updates
         mean_swap_loss /= num_updates
+        mean_entropy /= num_updates
+        if self.desired_kl is not None and self.schedule == 'adaptive':
+            mean_kl /= num_updates
+        mean_grad_norm /= num_updates
         self.storage.clear()
 
-        return mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss
+        return mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss, mean_entropy, mean_kl, mean_grad_norm

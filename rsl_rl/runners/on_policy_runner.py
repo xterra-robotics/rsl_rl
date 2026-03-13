@@ -129,7 +129,7 @@ class OnPolicyRunner:
                 start = stop
                 self.alg.compute_returns(critic_obs)
             
-            mean_value_loss, mean_surrogate_loss = self.alg.update()
+            mean_value_loss, mean_surrogate_loss, mean_entropy, mean_kl, mean_grad_norm = self.alg.update()
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
@@ -163,16 +163,40 @@ class OnPolicyRunner:
         mean_std = self.alg.actor_critic.std.mean()
         fps = int(self.num_steps_per_env * self.env.num_envs / (locs['collection_time'] + locs['learn_time']))
 
+        # Log losses and performance metrics
         self.writer.add_scalar('Loss/value_function', locs['mean_value_loss'], locs['it'])
         self.writer.add_scalar('Loss/surrogate', locs['mean_surrogate_loss'], locs['it'])
         self.writer.add_scalar('Loss/learning_rate', self.alg.learning_rate, locs['it'])
+        
+        # Log policy metrics
         self.writer.add_scalar('Policy/mean_noise_std', mean_std.item(), locs['it'])
+        self.writer.add_scalar('Policy/entropy', locs['mean_entropy'], locs['it'])
+        
+        # Log gradient information
+        self.writer.add_scalar('Gradients/mean_grad_norm', locs['mean_grad_norm'], locs['it'])
+        
+        # Log KL divergence if using adaptive schedule
+        if locs['mean_kl'] > 0:
+            self.writer.add_scalar('KL_Divergence/mean_kl', locs['mean_kl'], locs['it'])
+        
+        # Log performance metrics
         self.writer.add_scalar('Perf/total_fps', fps, locs['it'])
-        self.writer.add_scalar('Perf/collection time', locs['collection_time'], locs['it'])
+        self.writer.add_scalar('Perf/collection_time', locs['collection_time'], locs['it'])
         self.writer.add_scalar('Perf/learning_time', locs['learn_time'], locs['it'])
+        
         if len(locs['rewbuffer']) > 0:
+            # Log rewards
             self.writer.add_scalar('Train/mean_reward', statistics.mean(locs['rewbuffer']), locs['it'])
+            self.writer.add_scalar('Train/max_reward', max(locs['rewbuffer']), locs['it'])
+            self.writer.add_scalar('Train/min_reward', min(locs['rewbuffer']), locs['it'])
+            self.writer.add_scalar('Train/std_reward', statistics.stdev(locs['rewbuffer']) if len(locs['rewbuffer']) > 1 else 0, locs['it'])
+            
+            # Log episode length
             self.writer.add_scalar('Train/mean_episode_length', statistics.mean(locs['lenbuffer']), locs['it'])
+            self.writer.add_scalar('Train/max_episode_length', max(locs['lenbuffer']), locs['it'])
+            self.writer.add_scalar('Train/min_episode_length', min(locs['lenbuffer']), locs['it'])
+            
+            # Log time-based metrics for debugging non-stationary issues
             self.writer.add_scalar('Train/mean_reward/time', statistics.mean(locs['rewbuffer']), self.tot_time)
             self.writer.add_scalar('Train/mean_episode_length/time', statistics.mean(locs['lenbuffer']), self.tot_time)
 
@@ -185,6 +209,8 @@ class OnPolicyRunner:
                             'collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"""
                           f"""{'Value function loss:':>{pad}} {locs['mean_value_loss']:.4f}\n"""
                           f"""{'Surrogate loss:':>{pad}} {locs['mean_surrogate_loss']:.4f}\n"""
+                          f"""{'Policy entropy:':>{pad}} {locs['mean_entropy']:.4f}\n"""
+                          f"""{'Mean gradient norm:':>{pad}} {locs['mean_grad_norm']:.4f}\n"""
                           f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
                           f"""{'Mean reward:':>{pad}} {statistics.mean(locs['rewbuffer']):.2f}\n"""
                           f"""{'Mean episode length:':>{pad}} {statistics.mean(locs['lenbuffer']):.2f}\n""")
@@ -197,6 +223,8 @@ class OnPolicyRunner:
                             'collection_time']:.3f}s, learning {locs['learn_time']:.3f}s)\n"""
                           f"""{'Value function loss:':>{pad}} {locs['mean_value_loss']:.4f}\n"""
                           f"""{'Surrogate loss:':>{pad}} {locs['mean_surrogate_loss']:.4f}\n"""
+                          f"""{'Policy entropy:':>{pad}} {locs['mean_entropy']:.4f}\n"""
+                          f"""{'Mean gradient norm:':>{pad}} {locs['mean_grad_norm']:.4f}\n"""
                           f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n""")
                         #   f"""{'Mean reward/step:':>{pad}} {locs['mean_reward']:.2f}\n"""
                         #   f"""{'Mean episode length/episode:':>{pad}} {locs['mean_trajectory_length']:.2f}\n""")
