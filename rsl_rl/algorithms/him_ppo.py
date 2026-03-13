@@ -52,6 +52,7 @@ class HIMPPO:
                  schedule="fixed",
                  desired_kl=0.01,
                  device='cpu',
+                 use_spo=False,
                  ):
 
         self.device = device
@@ -80,12 +81,13 @@ class HIMPPO:
         self.lam = lam
         self.max_grad_norm = max_grad_norm
         self.use_clipped_value_loss = use_clipped_value_loss
+        self.use_spo = use_spo
 
     def init_storage(self, num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, action_shape):
         self.storage = HIMRolloutStorage(num_envs, num_transitions_per_env, actor_obs_shape, critic_obs_shape, action_shape, self.device)
 
     def test_mode(self):
-        self.actor_critic.test()
+        self.actor_critic.eval()
     
     def train_mode(self):
         self.actor_critic.train()
@@ -127,6 +129,7 @@ class HIMPPO:
         mean_entropy = 0
         mean_kl = 0
         mean_grad_norm = 0
+        mean_ratio_deviation = 0
         
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
 
@@ -163,10 +166,19 @@ class HIMPPO:
 
                 # Surrogate loss
                 ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
-                surrogate = -torch.squeeze(advantages_batch) * ratio
-                surrogate_clipped = -torch.squeeze(advantages_batch) * torch.clamp(ratio, 1.0 - self.clip_param,
-                                                                                1.0 + self.clip_param)
-                surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+                advantages = torch.squeeze(advantages_batch)
+
+                if self.use_spo:
+                    # SPO: smooth quadratic penalty instead of hard clipping
+                    surrogate_loss = -(
+                        advantages * ratio -
+                        torch.abs(advantages) * torch.pow(ratio - 1, 2) / (2 * self.clip_param)
+                    ).mean()
+                else:
+                    surrogate = -advantages * ratio
+                    surrogate_clipped = -advantages * torch.clamp(ratio, 1.0 - self.clip_param,
+                                                                  1.0 + self.clip_param)
+                    surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
 
                 # Value function loss
                 if self.use_clipped_value_loss:
@@ -192,6 +204,7 @@ class HIMPPO:
                 mean_swap_loss += swap_loss
                 mean_entropy += entropy_batch.mean().item()
                 mean_grad_norm += grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+                mean_ratio_deviation += torch.abs(ratio - 1).mean().item()
 
         num_updates = self.num_learning_epochs * self.num_mini_batches
         mean_value_loss /= num_updates
@@ -202,6 +215,7 @@ class HIMPPO:
         if self.desired_kl is not None and self.schedule == 'adaptive':
             mean_kl /= num_updates
         mean_grad_norm /= num_updates
+        mean_ratio_deviation /= num_updates
         self.storage.clear()
 
-        return mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss, mean_entropy, mean_kl, mean_grad_norm
+        return mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss, mean_entropy, mean_kl, mean_grad_norm, mean_ratio_deviation
