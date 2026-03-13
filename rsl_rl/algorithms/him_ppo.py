@@ -64,7 +64,10 @@ class HIMPPO:
         self.actor_critic = actor_critic
         self.actor_critic.to(self.device)
         self.storage = None # initialized later
-        self.optimizer = optim.Adam(self.actor_critic.parameters(), lr=learning_rate)
+        # Exclude estimator parameters — the estimator has its own optimizer
+        estimator_params = set(self.actor_critic.estimator.parameters())
+        self.policy_params = [p for p in self.actor_critic.parameters() if p not in estimator_params]
+        self.optimizer = optim.Adam(self.policy_params, lr=learning_rate)
         self.transition = HIMRolloutStorage.Transition()
 
         # PPO parameters
@@ -174,7 +177,7 @@ class HIMPPO:
                 # Gradient step
                 self.optimizer.zero_grad()
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.actor_critic.parameters(), self.max_grad_norm)
+                nn.utils.clip_grad_norm_(self.policy_params, self.max_grad_norm)
                 self.optimizer.step()
 
                 mean_value_loss += value_loss.item()
@@ -189,4 +192,4 @@ class HIMPPO:
         mean_swap_loss /= num_updates
         self.storage.clear()
 
-        return mean_value_loss, mean_surrogate_loss, estimation_loss, swap_loss
+        return mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss
