@@ -104,7 +104,7 @@ class HIMEstimator(nn.Module):
         log_p_s = F.log_softmax(score_s / self.temperature, dim=-1)
         log_p_t = F.log_softmax(score_t / self.temperature, dim=-1)
 
-        swap_loss = -0.5 * ((q_s * log_p_t).sum(dim=-1) + (q_t * log_p_s).sum(dim=-1)).mean()
+        # swap_loss = -0.5 * ((q_s * log_p_t).sum(dim=-1) + (q_t * log_p_s).sum(dim=-1)).mean()
         swap_loss = -0.5 * (q_s * log_p_t + q_t * log_p_s).mean()
         estimation_loss = F.mse_loss(pred_vel, vel)
         losses = estimation_loss + swap_loss
