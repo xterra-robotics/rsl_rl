@@ -124,8 +124,21 @@ class HIMActorCritic(nn.Module):
                 critic_layers.append(activation)
         self.critic = nn.Sequential(*critic_layers)
 
+        # Cost value function (V^cost) for H-infinity constraint
+        cost_critic_layers = []
+        cost_critic_layers.append(nn.Linear(mlp_input_dim_c, critic_hidden_dims[0]))
+        cost_critic_layers.append(activation)
+        for l in range(len(critic_hidden_dims)):
+            if l == len(critic_hidden_dims) - 1:
+                cost_critic_layers.append(nn.Linear(critic_hidden_dims[l], 1))
+            else:
+                cost_critic_layers.append(nn.Linear(critic_hidden_dims[l], critic_hidden_dims[l + 1]))
+                cost_critic_layers.append(activation)
+        self.cost_critic = nn.Sequential(*cost_critic_layers)
+
         print(f"Actor MLP: {self.actor}")
         print(f"Critic MLP: {self.critic}")
+        print(f"Cost Critic MLP: {self.cost_critic}")
         print(f'Estimator: {self.estimator.encoder}')
 
         # Action noise
@@ -185,3 +198,7 @@ class HIMActorCritic(nn.Module):
     def evaluate(self, critic_observations, **kwargs):
         value = self.critic(critic_observations)
         return value
+
+    def evaluate_cost(self, critic_observations, **kwargs):
+        cost_value = self.cost_critic(critic_observations)
+        return cost_value

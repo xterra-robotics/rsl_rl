@@ -46,7 +46,12 @@ class HIMRolloutStorage:
             self.action_mean = None
             self.action_sigma = None
             self.next_critic_observations = None
-        
+            # H-infinity fields
+            self.costs = None
+            self.disturbance_forces = None
+            self.cost_values = None
+            self.disturber_log_prob = None
+
         def clear(self):
             self.__init__()
 
@@ -78,6 +83,12 @@ class HIMRolloutStorage:
         self.mu = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
         self.sigma = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
 
+        # H-infinity fields
+        self.costs = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
+        self.disturbance_forces = torch.zeros(num_transitions_per_env, num_envs, 3, device=self.device)
+        self.cost_values = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
+        self.disturber_log_prob = torch.zeros(num_transitions_per_env, num_envs, 1, device=self.device)
+
         self.num_transitions_per_env = num_transitions_per_env
         self.num_envs = num_envs
 
@@ -96,6 +107,15 @@ class HIMRolloutStorage:
         self.actions_log_prob[self.step].copy_(transition.actions_log_prob.view(-1, 1))
         self.mu[self.step].copy_(transition.action_mean)
         self.sigma[self.step].copy_(transition.action_sigma)
+        # H-infinity fields
+        if transition.costs is not None:
+            self.costs[self.step].copy_(transition.costs.view(-1, 1))
+        if transition.disturbance_forces is not None:
+            self.disturbance_forces[self.step].copy_(transition.disturbance_forces)
+        if transition.cost_values is not None:
+            self.cost_values[self.step].copy_(transition.cost_values)
+        if transition.disturber_log_prob is not None:
+            self.disturber_log_prob[self.step].copy_(transition.disturber_log_prob.view(-1, 1))
         self.step += 1
 
     def clear(self):
@@ -146,6 +166,20 @@ class HIMRolloutStorage:
         old_mu = self.mu.flatten(0, 1)
         old_sigma = self.sigma.flatten(0, 1)
 
+        # H-infinity data
+        costs = self.costs.flatten(0, 1)
+        disturbance_forces = self.disturbance_forces.flatten(0, 1)
+        cost_values = self.cost_values.flatten(0, 1)
+        old_disturber_log_prob = self.disturber_log_prob.flatten(0, 1)
+
+        # Compute next cost values for H-inf constraint: V^cost(s_{t+1})
+        # Shift cost_values by 1 step; for last step, use last_cost_values set during compute_returns
+        next_cost_values_full = torch.zeros_like(self.cost_values)
+        next_cost_values_full[:-1] = self.cost_values[1:]
+        if hasattr(self, '_last_cost_values'):
+            next_cost_values_full[-1] = self._last_cost_values.unsqueeze(0)
+        next_cost_values = next_cost_values_full.flatten(0, 1)
+
         for epoch in range(num_epochs):
             for i in range(num_mini_batches):
 
@@ -163,5 +197,16 @@ class HIMRolloutStorage:
                 advantages_batch = advantages[batch_idx]
                 old_mu_batch = old_mu[batch_idx]
                 old_sigma_batch = old_sigma[batch_idx]
-                yield obs_batch, critic_observations_batch, actions_batch, next_critic_observations_batch, target_values_batch, advantages_batch, returns_batch, \
-                       old_actions_log_prob_batch, old_mu_batch, old_sigma_batch
+
+                # H-infinity batches
+                costs_batch = costs[batch_idx]
+                disturbance_forces_batch = disturbance_forces[batch_idx]
+                cost_values_batch = cost_values[batch_idx]
+                next_cost_values_batch = next_cost_values[batch_idx]
+                old_disturber_log_prob_batch = old_disturber_log_prob[batch_idx]
+
+                yield (obs_batch, critic_observations_batch, actions_batch, next_critic_observations_batch,
+                       target_values_batch, advantages_batch, returns_batch,
+                       old_actions_log_prob_batch, old_mu_batch, old_sigma_batch,
+                       costs_batch, disturbance_forces_batch, cost_values_batch,
+                       next_cost_values_batch, old_disturber_log_prob_batch)

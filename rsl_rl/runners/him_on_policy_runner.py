@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2021 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: BSD-3-Clause
-# 
+#
 # Redistribution and use in source and binary forms, with or without
 # modification, are permitted provided that the following conditions are met:
 #
@@ -55,7 +55,7 @@ class HIMOnPolicyRunner:
         self.device = device
         self.env = env
         if self.env.num_privileged_obs is not None:
-            num_critic_obs = self.env.num_privileged_obs 
+            num_critic_obs = self.env.num_privileged_obs
         else:
             num_critic_obs = self.env.num_obs
         self.num_actor_obs = self.env.num_obs
@@ -71,6 +71,14 @@ class HIMOnPolicyRunner:
         self.num_steps_per_env = self.cfg["num_steps_per_env"]
         self.save_interval = self.cfg["save_interval"]
 
+        # Pass task_reward_max to algorithm if using H-inf
+        if self.alg.use_hinf:
+            env_cfg = getattr(self.env, 'cfg', None)
+            if env_cfg is not None:
+                self.alg.task_reward_max = getattr(env_cfg.rewards, 'task_reward_max', 3.0) * env_cfg.sim.dt * env_cfg.control.decimation
+            else:
+                self.alg.task_reward_max = 0.06  # fallback: 3.0 * 0.005 * 4
+
         # init storage and model
         self.alg.init_storage(self.env.num_envs, self.num_steps_per_env, [self.env.num_obs], [self.env.num_privileged_obs], [self.env.num_actions])
 
@@ -82,7 +90,7 @@ class HIMOnPolicyRunner:
         self.current_learning_iteration = 0
 
         _, _ = self.env.reset()
-    
+
     def learn(self, num_learning_iterations, init_at_random_ep_len=False):
         # initialize writer
         if self.log_dir is not None and self.writer is None:
@@ -108,7 +116,16 @@ class HIMOnPolicyRunner:
             with torch.inference_mode():
                 for i in range(self.num_steps_per_env):
                     actions = self.alg.act(obs, critic_obs)
+
+                    # H-infinity: apply learned disturbance forces to env
+                    if self.alg.use_hinf and hasattr(self.env, 'set_external_disturbance'):
+                        self.env.set_external_disturbance(self.alg.transition.disturbance_forces)
+
                     obs, privileged_obs, rewards, dones, infos, termination_ids, termination_privileged_obs = self.env.step(actions)
+
+                    # Clear external disturbance after step
+                    if self.alg.use_hinf and hasattr(self.env, 'clear_external_disturbance'):
+                        self.env.clear_external_disturbance()
 
                     critic_obs = privileged_obs if privileged_obs is not None else obs
                     obs, critic_obs, rewards, dones = obs.to(self.device), critic_obs.to(self.device), rewards.to(self.device), dones.to(self.device)
@@ -119,7 +136,7 @@ class HIMOnPolicyRunner:
                     next_critic_obs[termination_ids] = termination_privileged_obs.clone().detach()
 
                     self.alg.process_env_step(rewards, dones, infos, next_critic_obs)
-                
+
                     if self.log_dir is not None:
                         # Book keeping
                         if 'episode' in infos:
@@ -138,8 +155,20 @@ class HIMOnPolicyRunner:
                 # Learning step
                 start = stop
                 self.alg.compute_returns(critic_obs)
-                
-            mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss, mean_entropy, mean_kl, mean_grad_norm, mean_ratio_deviation = self.alg.update()
+
+            update_results = self.alg.update()
+            # Unpack — supports both old (8-tuple) and new (11-tuple) returns
+            if len(update_results) == 11:
+                (mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss,
+                 mean_entropy, mean_kl, mean_grad_norm, mean_ratio_deviation,
+                 mean_hinf_loss, mean_disturber_loss, mean_cost_value_loss) = update_results
+            else:
+                (mean_value_loss, mean_surrogate_loss, mean_estimation_loss, mean_swap_loss,
+                 mean_entropy, mean_kl, mean_grad_norm, mean_ratio_deviation) = update_results
+                mean_hinf_loss = 0
+                mean_disturber_loss = 0
+                mean_cost_value_loss = 0
+
             stop = time.time()
             learn_time = stop - start
             if self.log_dir is not None:
@@ -147,7 +176,7 @@ class HIMOnPolicyRunner:
             if it % self.save_interval == 0:
                 self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(it)))
             ep_infos.clear()
-        
+
         self.current_learning_iteration += num_learning_iterations
         self.save(os.path.join(self.log_dir, 'model_{}.pt'.format(self.current_learning_iteration)))
 
@@ -178,19 +207,28 @@ class HIMOnPolicyRunner:
         self.writer.add_scalar('Loss/Estimation Loss', locs['mean_estimation_loss'], locs['it'])
         self.writer.add_scalar('Loss/Swap Loss', locs['mean_swap_loss'], locs['it'])
         self.writer.add_scalar('Loss/learning_rate', self.alg.learning_rate, locs['it'])
-        
+
         # Log policy metrics
         self.writer.add_scalar('Policy/mean_noise_std', mean_std.item(), locs['it'])
         self.writer.add_scalar('Policy/entropy', locs['mean_entropy'], locs['it'])
-        
+
         # Log gradient information
         self.writer.add_scalar('Gradients/mean_grad_norm', locs['mean_grad_norm'], locs['it'])
         self.writer.add_scalar('Policy/mean_ratio_deviation', locs['mean_ratio_deviation'], locs['it'])
-        
+
         # Log KL divergence if using adaptive schedule
         if locs['mean_kl'] > 0:
             self.writer.add_scalar('KL_Divergence/mean_kl', locs['mean_kl'], locs['it'])
-        
+
+        # H-infinity metrics
+        if self.alg.use_hinf:
+            self.writer.add_scalar('Hinf/hinf_loss', locs['mean_hinf_loss'], locs['it'])
+            self.writer.add_scalar('Hinf/disturber_loss', locs['mean_disturber_loss'], locs['it'])
+            self.writer.add_scalar('Hinf/cost_value_loss', locs['mean_cost_value_loss'], locs['it'])
+            self.writer.add_scalar('Hinf/lambda', self.alg.hinf_lambda, locs['it'])
+            self.writer.add_scalar('Hinf/eta', self.alg.hinf_eta, locs['it'])
+            self.writer.add_scalar('Hinf/disturber_std', self.alg.disturber.std.mean().item(), locs['it'])
+
         # Log performance metrics
         self.writer.add_scalar('Perf/total_fps', fps, locs['it'])
         self.writer.add_scalar('Perf/collection time', locs['collection_time'], locs['it'])
@@ -201,12 +239,12 @@ class HIMOnPolicyRunner:
             self.writer.add_scalar('Train/max_reward', max(locs['rewbuffer']), locs['it'])
             self.writer.add_scalar('Train/min_reward', min(locs['rewbuffer']), locs['it'])
             self.writer.add_scalar('Train/std_reward', statistics.stdev(locs['rewbuffer']) if len(locs['rewbuffer']) > 1 else 0, locs['it'])
-            
+
             # Log episode length statistics
             self.writer.add_scalar('Train/mean_episode_length', statistics.mean(locs['lenbuffer']), locs['it'])
             self.writer.add_scalar('Train/max_episode_length', max(locs['lenbuffer']), locs['it'])
             self.writer.add_scalar('Train/min_episode_length', min(locs['lenbuffer']), locs['it'])
-            
+
             # Log time-based metrics
             self.writer.add_scalar('Train/mean_reward/time', statistics.mean(locs['rewbuffer']), self.tot_time)
             self.writer.add_scalar('Train/mean_episode_length/time', statistics.mean(locs['lenbuffer']), self.tot_time)
@@ -228,8 +266,6 @@ class HIMOnPolicyRunner:
                           f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n"""
                           f"""{'Mean reward:':>{pad}} {statistics.mean(locs['rewbuffer']):.2f}\n"""
                           f"""{'Mean episode length:':>{pad}} {statistics.mean(locs['lenbuffer']):.2f}\n""")
-                        #   f"""{'Mean reward/step:':>{pad}} {locs['mean_reward']:.2f}\n"""
-                        #   f"""{'Mean episode length/episode:':>{pad}} {locs['mean_trajectory_length']:.2f}\n""")
         else:
             log_string = (f"""{'#' * width}\n"""
                           f"""{str.center(width, ' ')}\n\n"""
@@ -243,8 +279,13 @@ class HIMOnPolicyRunner:
                           f"""{'Mean gradient norm:':>{pad}} {locs['mean_grad_norm']:.4f}\n"""
                           f"""{'Mean ratio deviation:':>{pad}} {locs['mean_ratio_deviation']:.4f}\n"""
                           f"""{'Mean action noise std:':>{pad}} {mean_std.item():.2f}\n""")
-                        #   f"""{'Mean reward/step:':>{pad}} {locs['mean_reward']:.2f}\n"""
-                        #   f"""{'Mean episode length/episode:':>{pad}} {locs['mean_trajectory_length']:.2f}\n""")
+
+        if self.alg.use_hinf:
+            log_string += (f"""{'H-inf loss:':>{pad}} {locs['mean_hinf_loss']:.4f}\n"""
+                           f"""{'Disturber loss:':>{pad}} {locs['mean_disturber_loss']:.4f}\n"""
+                           f"""{'Cost value loss:':>{pad}} {locs['mean_cost_value_loss']:.4f}\n"""
+                           f"""{'H-inf lambda:':>{pad}} {self.alg.hinf_lambda:.4f}\n"""
+                           f"""{'H-inf eta:':>{pad}} {self.alg.hinf_eta:.4f}\n""")
 
         log_string += ep_string
         log_string += (f"""{'-' * width}\n"""
@@ -256,20 +297,34 @@ class HIMOnPolicyRunner:
         print(log_string)
 
     def save(self, path, infos=None):
-        torch.save({
+        save_dict = {
             'model_state_dict': self.alg.actor_critic.state_dict(),
             'optimizer_state_dict': self.alg.optimizer.state_dict(),
             'estimator_optimizer_state_dict': self.alg.actor_critic.estimator.optimizer.state_dict(),
             'iter': self.current_learning_iteration,
             'infos': infos,
-            }, path)
+        }
+        if self.alg.use_hinf:
+            save_dict['disturber_state_dict'] = self.alg.disturber.state_dict()
+            save_dict['disturber_optimizer_state_dict'] = self.alg.disturber_optimizer.state_dict()
+            save_dict['hinf_lambda'] = self.alg.hinf_lambda
+            save_dict['hinf_eta'] = self.alg.hinf_eta
+        torch.save(save_dict, path)
 
     def load(self, path, load_optimizer=True):
         loaded_dict = torch.load(path)
-        self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'])
+        self.alg.actor_critic.load_state_dict(loaded_dict['model_state_dict'], strict=False)
         if load_optimizer:
             self.alg.optimizer.load_state_dict(loaded_dict['optimizer_state_dict'])
             self.alg.actor_critic.estimator.optimizer.load_state_dict(loaded_dict['estimator_optimizer_state_dict'])
+        if self.alg.use_hinf and 'disturber_state_dict' in loaded_dict:
+            self.alg.disturber.load_state_dict(loaded_dict['disturber_state_dict'])
+            if load_optimizer and 'disturber_optimizer_state_dict' in loaded_dict:
+                self.alg.disturber_optimizer.load_state_dict(loaded_dict['disturber_optimizer_state_dict'])
+            if 'hinf_lambda' in loaded_dict:
+                self.alg.hinf_lambda = loaded_dict['hinf_lambda']
+            if 'hinf_eta' in loaded_dict:
+                self.alg.hinf_eta = loaded_dict['hinf_eta']
         self.current_learning_iteration = loaded_dict['iter']
         return loaded_dict['infos']
 
